@@ -1,8 +1,9 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional
 from collections import defaultdict
+from itertools import combinations
 import pandas as pd
 import numpy as np
 import lightgbm as lgb
@@ -56,24 +57,18 @@ except Exception as e:
     print(f"Warning: Item2Vec could not be loaded: {e}")
 
 print("Building co-occurrence & user history dictionaries...")
+# One pass over orders (items_ordered is a comma-separated list of item IDs) builds both:
+#  - cooc: item → {co-purchased item → count}
+#  - user_history_map: user_id → set(item_ids) for the user_ordered_this_before feature
 cooc = defaultdict(lambda: defaultdict(int))
-for _, row in orders.iterrows():
-    items_str = str(row.get("items_ordered", ""))
-    items = [x.strip() for x in items_str.split(",") if x.strip()]
-    for i in range(len(items)):
-        for j in range(i+1, len(items)):
-            cooc[items[i]][items[j]] += 1
-            cooc[items[j]][items[i]] += 1
-cooc = dict(cooc)
-
-# Build user → set(ordered item_ids) map for user_ordered_this_before feature
-# orders.items_ordered is comma-separated item IDs
 user_history_map = defaultdict(set)
-for _, row in orders.iterrows():
-    uid = row.get("user_id", "")
-    items_str = str(row.get("items_ordered", ""))
-    for iid in [x.strip() for x in items_str.split(",") if x.strip()]:
-        user_history_map[uid].add(iid)
+for uid, items_str in zip(orders["user_id"], orders["items_ordered"].astype(str)):
+    items = [x.strip() for x in items_str.split(",") if x.strip()]
+    user_history_map[uid].update(items)
+    for a, b in combinations(items, 2):
+        cooc[a][b] += 1
+        cooc[b][a] += 1
+cooc = dict(cooc)
 user_history_map = dict(user_history_map)
 
 le_map = {}
@@ -85,16 +80,41 @@ for col in ["user_segment", "meal_time", "hexagon_node", "candidate_category",
         le_map[col] = le
 
 max_awo = menu["avg_weekly_orders"].max()
+# label → code dicts (identical to LabelEncoder.transform for seen values)
+LE_LOOKUP = {col: {str(c): i for i, c in enumerate(le.classes_)} for col, le in le_map.items()}
+
+# ── Lookup indexes (built once; request handling must never scan the full tables) ──
+MENU_BY_ID = menu.set_index("item_id", drop=False)                       # item_id → row
+MENU_BY_REST = {rid: g for rid, g in menu.groupby("restaurant_id", sort=False)}  # keeps file order
+REST_BY_ID = rests.set_index("restaurant_id", drop=False)
+USERS_BY_ID = users.set_index("user_id", drop=False)
+# (city, segment, is_veg) → first matching user, plus city → first user as fallback
+USER_BY_PROFILE = {}
+USER_BY_CITY = {}
+for _, _u in users.iterrows():
+    USER_BY_PROFILE.setdefault((_u["city"], _u["user_segment"], bool(_u["is_veg"])), _u)
+    USER_BY_CITY.setdefault(_u["city"], _u)
+
+# Item2Vec vectors as one matrix so cosine similarity is a single matrix-vector product
+if item2vec_model is not None:
+    _kv = item2vec_model.wv
+    W_ROW = {k: i for i, k in enumerate(_kv.index_to_key)}
+    W_VEC = np.asarray(_kv.vectors)
+    W_NORM = np.linalg.norm(W_VEC, axis=1)
+else:
+    W_ROW, W_VEC, W_NORM = {}, None, None
 
 CATEGORY_CUISINES = {"Beverage", "Dessert"}
+LATENCY_BUDGET_MS = 100     # target from the problem statement
+DEFAULT_DAY_OF_WEEK = 3   # model feature; fixed so demo results are reproducible
 
-# FEATURES must exactly match the 33 features the csao_model.txt was trained on.
-# NOTE: In Iteration 3 of our solution (solution_context.md), we retrained on Kaggle
-# WITHOUT hexagon_node_enc and is_hexagon_candidate to eliminate data leakage (AUC 1.0).
-# The model artifact here reflects the final CLEAN Kaggle run (AUC 0.7741).
+# FEATURES must exactly match the 33 features csao_model.txt was trained on.
+# NOTE: the docs describe a retrain WITHOUT hexagon_node_enc / is_hexagon_candidate (to remove
+# label leakage), but the artifact currently shipped in model_artifacts/ still gives those two
+# features the highest gain (see GET /api/model/importance). Verify which model you intend to ship.
 # user_ordered_this_before is computed at runtime and used in post-model score boosting.
 FEATURES = [
-    "hexagon_node_enc", "is_hexagon_candidate",   # kept for model compat; zero-weighted post-leakage-fix
+    "hexagon_node_enc", "is_hexagon_candidate",   # NOT zero-weighted in the shipped artifact
     "user_historical_aov", "user_segment_enc", "price_sensitivity",
     "dessert_affinity", "beverage_affinity", "total_orders_lifetime",
     "user_item_affinity", "user_cuisine_affinity", "affinity_match",
@@ -117,6 +137,9 @@ class ProfileRequest(BaseModel):
     is_veg: bool
     city: str
     meal_time: str
+    # Optional: a concrete user (from /api/profiles). When given, that user's real order
+    # history drives user_ordered_this_before instead of "first user matching the segment".
+    user_id: Optional[str] = None
 
 class RecommendRequest(BaseModel):
     restaurant_id: str
@@ -133,7 +156,8 @@ def get_anchor_cuisine(cart_items_info):
         return real_cuisine_items["cuisine"].mode().iloc[0]
     if len(cart_items_info) > 0:
         rest_id = cart_items_info["restaurant_id"].iloc[0]
-        rest_items = menu[(menu["restaurant_id"] == rest_id) & (~menu["cuisine"].isin(CATEGORY_CUISINES))]
+        rest_menu_all = MENU_BY_REST[rest_id]
+        rest_items = rest_menu_all[~rest_menu_all["cuisine"].isin(CATEGORY_CUISINES)]
         if len(rest_items) > 0:
             return rest_items["cuisine"].mode().iloc[0]
     return "North Indian"
@@ -143,7 +167,7 @@ def get_anchor_cuisine(cart_items_info):
 # HEXAGON CANDIDATE GENERATOR (identical to legacy Streamlit app.py)
 # ─────────────────────────────────────────────────────────────────────────────
 def generate_candidates(restaurant_id, cart_item_ids, user_row, meal_time, hour):
-    rest_menu = menu[menu["restaurant_id"] == restaurant_id].copy()
+    rest_menu = MENU_BY_REST[restaurant_id]
     rest_menu = rest_menu[~rest_menu["item_id"].isin(cart_item_ids)]
 
     if user_row["is_veg"]:
@@ -155,7 +179,7 @@ def generate_candidates(restaurant_id, cart_item_ids, user_row, meal_time, hour)
     candidates = []
     log_lines = []
 
-    cart_items_info = menu[menu["item_id"].isin(cart_item_ids)]
+    cart_items_info = MENU_BY_ID.loc[cart_item_ids]
     anchor_cuisine = get_anchor_cuisine(cart_items_info)
     cart_value = cart_items_info["price"].sum()
     n_items = len(cart_item_ids)
@@ -165,13 +189,10 @@ def generate_candidates(restaurant_id, cart_item_ids, user_row, meal_time, hour)
 
     # Real embedding_variance from Item2Vec vectors (Chaos Cart trigger)
     # Per solution_context.md: variance of item vectors detects cross-cuisine chaos
-    if item2vec_model is not None and len(cart_item_ids) >= 2:
-        cart_vecs_ev = [item2vec_model.wv[iid] for iid in cart_item_ids
-                        if iid in item2vec_model.wv]
-        if len(cart_vecs_ev) >= 2:
-            embedding_variance = float(np.var(np.array(cart_vecs_ev), axis=0).mean())
-        else:
-            embedding_variance = float(cuisines_in_cart * 0.1)
+    cart_rows = [W_ROW[iid] for iid in cart_item_ids if iid in W_ROW]
+    cart_vecs = W_VEC[cart_rows] if cart_rows else None   # (n_cart_in_vocab, dim) or None
+    if cart_vecs is not None and len(cart_item_ids) >= 2 and len(cart_rows) >= 2:
+        embedding_variance = float(np.var(cart_vecs, axis=0).mean())
     else:
         embedding_variance = float(cuisines_in_cart * 0.1)
     # Chaos threshold τ tuned on historical data (see solution_context.md Edge Case 2)
@@ -205,28 +226,23 @@ def generate_candidates(restaurant_id, cart_item_ids, user_row, meal_time, hour)
             "sim_score": sim_score,
         })
 
-    cart_vecs = []
-    if item2vec_model is not None:
-        for cid in cart_item_ids:
-            if cid in item2vec_model.wv:
-                cart_vecs.append(item2vec_model.wv[cid])
+    avg_cart_vec = cart_vecs.mean(axis=0) if cart_vecs is not None else None
+    avg_cart_norm = float(np.linalg.norm(avg_cart_vec)) if avg_cart_vec is not None else 0.0
 
     def rank_by_similarity(pool, n=2):
         if len(pool) == 0:
             return pd.DataFrame(columns=list(rest_menu.columns) + ["sim_score"])
-        if len(cart_vecs) > 0 and item2vec_model is not None:
-            avg_cart_vec = np.mean(cart_vecs, axis=0)
-            scores = []
-            for _, item in pool.iterrows():
-                iid = item["item_id"]
-                if iid in item2vec_model.wv:
-                    ivec = item2vec_model.wv[iid]
-                    sim = np.dot(avg_cart_vec, ivec) / (np.linalg.norm(avg_cart_vec) * np.linalg.norm(ivec) + 1e-9)
-                    scores.append(sim)
-                else:
-                    scores.append(-1)
+        if avg_cart_vec is not None:
+            # Cosine similarity of every pool item to the mean cart vector, vectorised.
+            # Items missing from the Item2Vec vocabulary score -1 (ranked last).
+            rows = np.fromiter((W_ROW.get(i, -1) for i in pool["item_id"]), dtype=np.int64, count=len(pool))
+            known = rows >= 0
+            sims = np.full(len(pool), -1.0)
+            if known.any():
+                r = rows[known]
+                sims[known] = (W_VEC[r] @ avg_cart_vec) / (avg_cart_norm * W_NORM[r] + 1e-9)
             pool = pool.copy()
-            pool["sim_score"] = scores
+            pool["sim_score"] = sims
             return pool.sort_values("sim_score", ascending=False).head(n)
         pool = pool.copy()
         pool["sim_score"] = 0.0
@@ -352,13 +368,11 @@ def generate_candidates(restaurant_id, cart_item_ids, user_row, meal_time, hour)
     ext_filtered_names = []
     for c in candidates:
         if c["category"] == "Extension":
-            ext_gid_arr = menu[menu["item_id"] == c["item_id"]]["global_item_id"].values
-            if len(ext_gid_arr) > 0:
-                ext_gid = ext_gid_arr[0]
-                required_parents = EXTENSION_PARENTS.get(ext_gid, set())
-                if required_parents and not required_parents.intersection(cart_global_ids):
-                    ext_filtered_names.append(c["item_name"])
-                    continue  # skip — no valid parent in cart
+            ext_gid = MENU_BY_ID.at[c["item_id"], "global_item_id"]
+            required_parents = EXTENSION_PARENTS.get(ext_gid, set())
+            if required_parents and not required_parents.intersection(cart_global_ids):
+                ext_filtered_names.append(c["item_name"])
+                continue  # skip — no valid parent in cart
         filtered_candidates.append(c)
     candidates = filtered_candidates
     if ext_filtered_names:
@@ -368,61 +382,76 @@ def generate_candidates(restaurant_id, cart_item_ids, user_row, meal_time, hour)
     if not candidates: return pd.DataFrame(), log_lines
 
     cdf = pd.DataFrame(candidates)
-    cdf["cart_value"] = cart_value
-    cdf["n_items_in_cart"] = n_items
-    cdf["embedding_variance"] = embedding_variance
-    cdf["is_chaos_cart"] = is_chaos
-    cdf["anchor_cuisine"] = anchor_cuisine
-    cdf["user_historical_aov"] = aov
-    cdf["aov_headroom"] = headroom
-    cdf["price_ratio"] = cdf["price"] / max(cart_value, 1)
-    cdf["candidate_price"] = cdf["price"]
-    cdf["candidate_is_veg"] = cdf["is_veg"].astype(int)
-    cdf["candidate_category"] = cdf["category"]
-    cdf["candidate_cuisine"] = cdf["cuisine"]
-    base_pop = cdf["avg_weekly_orders"] / max(max_awo, 1)
-    cdf["item_popularity_score"] = np.clip(base_pop + np.random.normal(0, 0.05, len(cdf)), 0, 1)
-    cdf["user_segment"] = user_row["user_segment"]
-    cdf["meal_time"] = meal_time
-    cdf["hour_of_day"] = hour
-    cdf["day_of_week"] = 3
-    cdf["city_tier"] = user_row["city_tier"]
-    cdf["is_hexagon_candidate"] = 1
-    cdf["price_sensitivity"] = user_row.get("price_sensitivity", 0.5)
-    cdf["dessert_affinity"] = user_row.get("dessert_affinity", 0.5)
-    cdf["beverage_affinity"] = user_row.get("beverage_affinity", 0.5)
-    cdf["total_orders_lifetime"] = user_row.get("total_orders_lifetime", 20)
-    cdf["user_item_affinity"] = 0.049
-    cdf["user_cuisine_affinity"] = np.where(cdf["cuisine"] == user_row.get("preferred_cuisine", ""), 0.35, 0.15)
-    cdf["affinity_match"] = np.where(cdf["category"]=="Beverage", cdf["beverage_affinity"], np.where(cdf["category"]=="Dessert", cdf["dessert_affinity"], 0.5))
-    cdf["price_match"] = (cdf["candidate_is_veg"] == int(user_row["is_veg"])).astype(int)
-    cdf["budget_safe"] = (cdf["candidate_price"] <= headroom * 0.4).astype(int)
-    cdf["is_beverage"] = (cdf["category"] == "Beverage").astype(int)
-    cdf["is_dessert"] = (cdf["category"] == "Dessert").astype(int)
-    cdf["is_extension"] = (cdf["category"] == "Extension").astype(int)
+
+    # Build every feature column as a numpy array / scalar first and attach them in ONE
+    # concat. (Assigning ~50 columns one by one cost ~25% of the request in pandas overhead.)
+    price = cdf["price"].to_numpy()
+    category = cdf["category"].to_numpy()
+    cuisine = cdf["cuisine"].to_numpy()
+    is_veg_i = cdf["is_veg"].to_numpy().astype(int)
+    is_bev = category == "Beverage"
+    is_des = category == "Dessert"
+    # Deterministic popularity: the same cart must always return the same recommendations
+    # (the old version added N(0, 0.05) noise, which reshuffled near-ties between requests).
+    popularity = np.clip(cdf["avg_weekly_orders"].to_numpy() / max(max_awo, 1), 0, 1)
+    bev_aff = user_row.get("beverage_affinity", 0.5)
+    des_aff = user_row.get("dessert_affinity", 0.5)
 
     # user_ordered_this_before: has this user ordered this specific item before?
     # Per solution_context.md: "single fastest way to drag an F1 score out of the 30s"
     user_hist = user_history_map.get(str(user_row.get("user_id", "")), set())
-    cdf["user_ordered_this_before"] = cdf["item_id"].isin(user_hist).astype(int)
+    ordered_before = cdf["item_id"].isin(user_hist).to_numpy().astype(int)
 
-    # user_item_affinity: fraction of this user's orders that included this item
-    # A non-zero, user-specific signal rather than a flat constant
-    total_user_orders = max(user_row.get("total_orders_lifetime", 20), 1)
-    cdf["user_item_affinity"] = (
-        cdf["user_ordered_this_before"] * 0.3  # known favourite gets a 30% signal
-        + (1 - cdf["user_ordered_this_before"]) * (cdf["item_popularity_score"] * 0.049)
-    )
+    rest_info = REST_BY_ID.loc[restaurant_id]
 
-    rest_info = rests[rests["restaurant_id"] == restaurant_id].iloc[0]
-    cdf["avg_rating"] = rest_info["avg_rating"]
-    cdf["is_chain"] = int(rest_info["is_chain"])
-    cdf["price_range"] = rest_info["price_range"]
+    feats = {
+        "cart_value": cart_value,
+        "n_items_in_cart": n_items,
+        "embedding_variance": embedding_variance,
+        "is_chaos_cart": is_chaos,
+        "anchor_cuisine": anchor_cuisine,
+        "user_historical_aov": aov,
+        "aov_headroom": headroom,
+        "price_ratio": price / max(cart_value, 1),
+        "candidate_price": price,
+        "candidate_is_veg": is_veg_i,
+        "candidate_category": category,
+        "candidate_cuisine": cuisine,
+        "item_popularity_score": popularity,
+        "user_segment": user_row["user_segment"],
+        "meal_time": meal_time,
+        "hour_of_day": hour,
+        "day_of_week": DEFAULT_DAY_OF_WEEK,
+        "city_tier": user_row["city_tier"],
+        "is_hexagon_candidate": 1,
+        "price_sensitivity": user_row.get("price_sensitivity", 0.5),
+        "dessert_affinity": des_aff,
+        "beverage_affinity": bev_aff,
+        "total_orders_lifetime": user_row.get("total_orders_lifetime", 20),
+        "user_cuisine_affinity": np.where(cuisine == user_row.get("preferred_cuisine", ""), 0.35, 0.15),
+        "affinity_match": np.where(is_bev, bev_aff, np.where(is_des, des_aff, 0.5)),
+        "price_match": (is_veg_i == int(user_row["is_veg"])).astype(int),
+        "budget_safe": (price <= headroom * 0.4).astype(int),
+        "is_beverage": is_bev.astype(int),
+        "is_dessert": is_des.astype(int),
+        "is_extension": (category == "Extension").astype(int),
+        "user_ordered_this_before": ordered_before,
+        # fraction-of-orders style signal: known favourites get 0.3, everything else a
+        # popularity-scaled trickle (a user-specific signal rather than a flat constant)
+        "user_item_affinity": ordered_before * 0.3 + (1 - ordered_before) * (popularity * 0.049),
+        "avg_rating": rest_info["avg_rating"],
+        "is_chain": int(rest_info["is_chain"]),
+        "price_range": rest_info["price_range"],
+    }
+    cdf = pd.concat([cdf, pd.DataFrame(feats, index=cdf.index)], axis=1)
 
-    for col in le_map:
-        if col in cdf.columns:
-            try: cdf[col + "_enc"] = le_map[col].transform(cdf[col].astype(str))
-            except ValueError: cdf[col + "_enc"] = 0
+    # Label-encode categoricals with precomputed dict lookups (cheaper than LabelEncoder.transform).
+    # Same semantics as before: if any value in a column is unseen, the whole column encodes to 0.
+    enc = {}
+    for col, mapping in LE_LOOKUP.items():
+        codes = [mapping.get(v) for v in cdf[col].astype(str)]
+        enc[col + "_enc"] = 0 if None in codes else np.asarray(codes)
+    cdf = pd.concat([cdf, pd.DataFrame(enc, index=cdf.index)], axis=1)
 
     return cdf, log_lines
 
@@ -485,10 +514,10 @@ def get_restaurants(city: Optional[str] = None):
 @app.get("/api/menu/{restaurant_id}")
 def get_menu(restaurant_id: str):
     """Return menu items for a restaurant, including category and cuisine."""
-    m = menu[menu["restaurant_id"] == restaurant_id][
-        ["item_id", "item_name", "price", "is_veg", "category", "cuisine"]
-    ].to_dict("records")
-    return m
+    rest_menu = MENU_BY_REST.get(restaurant_id)
+    if rest_menu is None:
+        raise HTTPException(status_code=404, detail=f"Unknown restaurant_id: {restaurant_id}")
+    return rest_menu[["item_id", "item_name", "price", "is_veg", "category", "cuisine"]].to_dict("records")
 
 
 @app.get("/api/profiles")
@@ -515,27 +544,40 @@ def get_profiles():
 
 @app.post("/api/recommend")
 def get_recommendations(req: RecommendRequest):
+    t_start = time.perf_counter()
     if not req.cart_item_ids:
         return {"recommendations": [], "user_aov": 450, "cart_value": 0, "headroom": 450, "engine_log": []}
 
-    matching = users[(users["city"] == req.profile.city) &
-                     (users["user_segment"] == req.profile.segment) &
-                     (users["is_veg"] == req.profile.is_veg)]
+    rest_menu = MENU_BY_REST.get(req.restaurant_id)
+    if rest_menu is None:
+        raise HTTPException(status_code=404, detail=f"Unknown restaurant_id: {req.restaurant_id}")
+    cart_ids = list(dict.fromkeys(req.cart_item_ids))   # de-duplicate, keep order
+    valid_ids = set(rest_menu["item_id"])
+    unknown = [i for i in cart_ids if i not in valid_ids]
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"Items not on this restaurant's menu: {unknown}")
 
-    if len(matching) > 0:
-        user_row = matching.iloc[0]
-    else:
-        city_m = users[users["city"] == req.profile.city]
-        user_row = city_m.iloc[0] if len(city_m) > 0 else users.iloc[0]
+    # Pick the user: explicit user_id if given, else first user matching city/segment/diet,
+    # else any user in the city, else the first user.
+    user_row = None
+    if req.profile.user_id and req.profile.user_id in USERS_BY_ID.index:
+        user_row = USERS_BY_ID.loc[req.profile.user_id].copy()
+        user_row["is_veg"] = req.profile.is_veg   # the UI's veg toggle wins over the stored diet
+    if user_row is None:
+        user_row = USER_BY_PROFILE.get((req.profile.city, req.profile.segment, req.profile.is_veg))
+    if user_row is None:
+        user_row = USER_BY_CITY.get(req.profile.city)
+    if user_row is None:
+        user_row = users.iloc[0]
 
     hour_map = {"breakfast": 9, "lunch": 13, "evening_snack": 17, "snacks": 17, "dinner": 20, "late_night": 23}
     hour = hour_map.get(req.profile.meal_time, 20)
 
-    t0 = time.time()
-    cdf, log_lines = generate_candidates(req.restaurant_id, req.cart_item_ids, user_row, req.profile.meal_time, hour)
-    t_gen = time.time() - t0
+    t0 = time.perf_counter()
+    cdf, log_lines = generate_candidates(req.restaurant_id, cart_ids, user_row, req.profile.meal_time, hour)
+    t_gen = time.perf_counter() - t0
 
-    cart_items_info = menu[menu["item_id"].isin(req.cart_item_ids)]
+    cart_items_info = MENU_BY_ID.loc[cart_ids]
     cart_value = cart_items_info["price"].sum()
     headroom = max(0, user_row["historical_aov"] - cart_value)
     cart_categories = set(cart_items_info["category"].tolist())
@@ -554,10 +596,9 @@ def get_recommendations(req: RecommendRequest):
         if f not in X_demo.columns: X_demo[f] = 0
     X_demo = X_demo[FEATURES]
 
-    t1 = time.time()
+    t1 = time.perf_counter()
     cdf["lgb_score"] = model.predict(X_demo)
-    t_pred = time.time() - t1
-    t_total = (t_gen + t_pred) * 1000
+    t_pred = time.perf_counter() - t1
 
     # Post-model boosting
     anchor_cuisine = get_anchor_cuisine(cart_items_info)
@@ -595,14 +636,6 @@ def get_recommendations(req: RecommendRequest):
     if len(cdf) > 0:
         log_lines.append(f"  Top score: {cdf.iloc[0]['score']:.4f} ({cdf.iloc[0]['item_name']} — {cdf.iloc[0]['hexagon_node']})")
     log_lines.append(f"  Inference time: {t_pred*1000:.1f}ms")
-    log_lines.append("")
-    log_lines.append("═══════════════════════════════════════════════")
-    log_lines.append("  PERFORMANCE")
-    log_lines.append("═══════════════════════════════════════════════")
-    log_lines.append(f"  Candidate generation: {t_gen*1000:.1f}ms")
-    log_lines.append(f"  LightGBM inference:   {t_pred*1000:.1f}ms")
-    latency_status = "✅ PASS (<300ms)" if t_total < 300 else "⚠️ SLOW"
-    log_lines.append(f"  Total latency:        {t_total:.1f}ms  {latency_status}")
 
     # Apply diversity
     top_recs_df = diversify_top_k(cdf, k=5, cart_categories=cart_categories)
@@ -622,6 +655,18 @@ def get_recommendations(req: RecommendRequest):
             "sim_score": float(r.get("sim_score", 0)) if r.get("sim_score") is not None else 0.0,
         })
 
+    # End-to-end server-side time for the whole request: validation, user lookup,
+    # candidate generation, feature building, LightGBM, boosts, diversification.
+    t_total = (time.perf_counter() - t_start) * 1000
+    log_lines.append("")
+    log_lines.append("═══════════════════════════════════════════════")
+    log_lines.append("  PERFORMANCE")
+    log_lines.append("═══════════════════════════════════════════════")
+    log_lines.append(f"  Candidate generation: {t_gen*1000:.1f}ms")
+    log_lines.append(f"  LightGBM inference:   {t_pred*1000:.1f}ms")
+    latency_status = f"✅ PASS (<{LATENCY_BUDGET_MS}ms)" if t_total < LATENCY_BUDGET_MS else f"⚠️ OVER {LATENCY_BUDGET_MS}ms BUDGET"
+    log_lines.append(f"  Total latency:        {t_total:.1f}ms  {latency_status}")
+
     return {
         "user_aov": float(user_row["historical_aov"]),
         "cart_value": float(cart_value),
@@ -630,6 +675,21 @@ def get_recommendations(req: RecommendRequest):
         "engine_log": log_lines,
         "latency_ms": round(t_total, 1),
     }
+
+
+@app.get("/api/model/importance")
+def model_importance(top: int = 8):
+    """Real LightGBM gain importance (normalised to the largest = 1.0), for the Insights UI."""
+    gain = model.feature_importance(importance_type="gain")
+    order = np.argsort(gain)[::-1][: max(1, min(top, len(FEATURES)))]
+    peak = float(gain.max()) or 1.0
+    return [{"feature": FEATURES[i], "importance": round(float(gain[i]) / peak, 4)} for i in order]
+
+
+@app.get("/health")
+def health():
+    """Liveness probe (e.g. Render health check / keep-warm ping)."""
+    return {"status": "ok", "restaurants": len(MENU_BY_REST), "menu_items": len(menu)}
 
 
 if __name__ == "__main__":

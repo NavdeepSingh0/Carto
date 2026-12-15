@@ -13,6 +13,7 @@ bento_demo/frontend/dist/
 # Large/unnecessary files
 ui-frames/
 *.mp4
+!bento_demo/frontend/public/media/*.mp4
 *.webm
 *.gif
 
@@ -39,3 +40,6 @@ out.txt
 test_out*.txt
 test_recs.py
 check_data*.py
+
+# Logs
+*.log

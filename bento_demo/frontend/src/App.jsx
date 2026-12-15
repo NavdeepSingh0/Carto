@@ -1,265 +1,170 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { Utensils, Bell, FlaskConical, ExternalLink } from 'lucide-react';
-import PersonaPanel from './components/PersonaPanel';
-import RestaurantList from './components/RestaurantList';
-import MenuPanel from './components/MenuPanel';
-import PairsWellRail from './components/PairsWellRail';
-import InsightsPanel from './components/InsightsPanel';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { Loader2, ServerCrash } from 'lucide-react';
+import Header from './components/Header';
+import SetupTile from './components/SetupTile';
+import BrowseTile from './components/BrowseTile';
+import CartTile from './components/CartTile';
+import RecommendRail from './components/RecommendRail';
+import ShowcaseTile from './components/ShowcaseTile';
+import InsightsTile from './components/InsightsTile';
+import { useBootstrap } from './hooks/useBootstrap';
+import { useCart } from './hooks/useCart';
+import { useFetch } from './hooks/useFetch';
+import { useRecommendations } from './hooks/useRecommendations';
 
-const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8085';
-
-// ─── Disclaimer Banner ───────────────────────────────────────────────────────
-function DisclaimerBanner() {
-  const [dismissed, setDismissed] = React.useState(false);
-  if (dismissed) return null;
+function ServerBanner({ status, onRetry }) {
+  if (status === 'ready' || status === 'loading') return null;
+  const failed = status === 'error';
   return (
-    <div style={{
-      background: 'linear-gradient(135deg, #fffbeb, #fef3c7)',
-      border: '1px solid #f59e0b',
-      borderRadius: '12px',
-      padding: '10px 16px',
-      marginBottom: '16px',
-      display: 'flex',
-      alignItems: 'flex-start',
-      gap: '10px',
-      maxWidth: '1600px',
-      margin: '0 auto 16px auto',
-      width: '100%',
-      boxSizing: 'border-box',
-    }}>
-      <FlaskConical size={18} style={{ color: '#d97706', flexShrink: 0, marginTop: '1px' }} />
-      <div style={{ flex: 1, fontSize: '13px', lineHeight: '1.5', color: '#78350f' }}>
-        <strong style={{ color: '#92400e' }}>Reference Demo — Not a Production System.</strong>{' '}
-        This interactive demo is a <em>conceptual prototype</em> built to illustrate the CSAO Recommendation System's logic
-        using a synthetic dataset (1,000 users · 500 restaurants · 9,114 items). It is intended as a visual reference
-        for how the Hexagon Engine + LightGBM Ranker would operate, and is{' '}
-        <strong>not Zomato's actual recommendation infrastructure</strong>.
-        All users, restaurants, and orders are synthetically generated for demonstration purposes only.
-        <span style={{ marginLeft: '12px' }}>
-          <a href="https://kaggle.com/datasets/navdeepdhunna/csao-dataset-2" target="_blank" rel="noreferrer"
-            style={{ color: '#b45309', textDecoration: 'underline', marginRight: '10px' }}>
-            📊 Dataset
-          </a>
-        </span>
-      </div>
-      <button onClick={() => setDismissed(true)} style={{
-        background: 'none', border: 'none', cursor: 'pointer', color: '#92400e',
-        fontSize: '18px', lineHeight: 1, padding: '0 4px', flexShrink: 0
-      }}>×</button>
+    <div role="status"
+      className={`mx-auto mt-4 flex w-full max-w-[1480px] items-center gap-3 rounded-2xl px-5 py-3.5 text-sm ${
+        failed ? 'bg-brand-soft text-brand-strong' : 'bg-[#fff3d6] text-[#6e4300]'
+      }`}>
+      {failed ? <ServerCrash size={18} aria-hidden /> : <Loader2 size={18} className="animate-spin" aria-hidden />}
+      <p className="flex-1">
+        {failed
+          ? 'The demo server isn’t responding.'
+          : <><strong>The demo server is waking up.</strong> Free hosting can take up to a minute on the first visit — retrying automatically.</>}
+      </p>
+      {failed && (
+        <button type="button" onClick={onRetry} className="h-9 rounded-full bg-ink px-4 font-semibold text-white">Retry</button>
+      )}
     </div>
   );
 }
 
-function App() {
-  const [profile, setProfile] = useState({
-    segment: 'mid',
-    is_veg: false,
-    city: 'Mumbai',
-    meal_time: 'lunch',
-  });
+function Toast({ toast }) {
+  return (
+    <div className="pointer-events-none fixed inset-x-0 bottom-6 z-50 flex justify-center px-4" role="status" aria-live="polite">
+      <AnimatePresence>
+        {toast && (
+          <motion.p key={toast.id} initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 8 }}
+            className="rounded-full bg-ink px-5 py-3 text-sm font-medium text-white shadow-lift">
+            {toast.msg}
+          </motion.p>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
 
-  const [cities, setCities] = useState([]);
-  const [restaurants, setRestaurants] = useState([]);
-  const [selectedRestaurantId, setSelectedRestaurantId] = useState(null);
-  const [menu, setMenu] = useState([]);
-  const [cart, setCart] = useState([]);
-  const [recData, setRecData] = useState(null);
-  const [userAov, setUserAov] = useState(450);
-  const [cartValue, setCartValue] = useState(0);
-  const [headroom, setHeadroom] = useState(450);
-  const [engineLog, setEngineLog] = useState([]);
-  const [latencyMs, setLatencyMs] = useState(null);
+export default function App() {
+  const boot = useBootstrap();
+  const ready = boot.status === 'ready';
 
-  // Fetch cities on mount
+  // ── who is ordering ──
+  const [cityChoice, setCityChoice] = useState(null);
+  const [segment, setSegment] = useState('mid');
+  const [isVeg, setIsVeg] = useState(false);
+  const [mealTime, setMealTime] = useState('dinner');
+  const city = cityChoice ?? (boot.cities.includes('Mumbai') ? 'Mumbai' : boot.cities[0] ?? 'Mumbai');
+  const persona = boot.profiles.find((p) => p.city === city && p.segment === segment);
+
+  // ── where / what ──
+  const [restaurantId, setRestaurantId] = useState(null);   // restaurant being browsed
+  const [cartRid, setCartRid] = useState(null);             // restaurant the cart belongs to
+  const cart = useCart();
+  const cartRestaurantId = cart.lines.length ? cartRid : null;
+
+  const restaurants = useFetch(ready ? `/api/restaurants?city=${encodeURIComponent(city)}` : null);
+  const menu = useFetch(restaurantId ? `/api/menu/${restaurantId}` : null);
+  const restaurantsState = { ...restaurants, loading: !ready || restaurants.loading };
+
+  // ── recommendations for the cart ──
+  const profile = useMemo(
+    () => ({ segment, is_veg: isVeg, city, meal_time: mealTime, user_id: persona?.user_id ?? null }),
+    [segment, isVeg, city, mealTime, persona?.user_id],
+  );
+  const cartIds = useMemo(() => cart.lines.map((l) => l.item_id), [cart.lines]);
+  const recs = useRecommendations({ restaurantId: cartRestaurantId, cartIds, profile });
+  const picks = recs.data?.recommendations ?? [];
+  const nodesUsed = new Set(picks.map((r) => r.hexagon_node)).size;
+
+  // ── tiny toast ──
+  const [toast, setToast] = useState(null);
+  const notify = useCallback((msg) => setToast({ id: Date.now(), msg }), []);
   useEffect(() => {
-    fetch(`${API_BASE}/api/cities`)
-      .then(r => r.json())
-      .then(data => setCities(data))
-      .catch(err => console.error('Failed to load cities:', err));
-  }, []);
+    if (!toast) return undefined;
+    const t = setTimeout(() => setToast(null), 3600);
+    return () => clearTimeout(t);
+  }, [toast]);
 
-  // Fetch restaurants when city changes
-  useEffect(() => {
-    fetch(`${API_BASE}/api/restaurants?city=${encodeURIComponent(profile.city)}`)
-      .then(r => r.json())
-      .then(data => {
-        setRestaurants(data);
-        if (data.length > 0) {
-          setSelectedRestaurantId(data[0].restaurant_id);
-        }
-      })
-      .catch(err => console.error('Failed to load restaurants:', err));
-  }, [profile.city]);
+  // ── handlers: the rules of the demo live here ──
+  const changeCity = (c) => {
+    if (c === city) return;
+    if (cart.lines.length) { cart.clear(); notify(`Cart cleared — switched to ${c}.`); }
+    setCityChoice(c);
+    setRestaurantId(null);
+  };
 
-  // Fetch menu when restaurant changes
-  useEffect(() => {
-    if (!selectedRestaurantId) return;
-    fetch(`${API_BASE}/api/menu/${selectedRestaurantId}`)
-      .then(r => r.json())
-      .then(data => setMenu(data))
-      .catch(err => console.error('Failed to load menu:', err));
-  }, [selectedRestaurantId]);
-
-  // Filtered menu based on veg preference
-  const filteredMenu = profile.is_veg ? menu.filter(i => i.is_veg) : menu;
-
-  // Fetch recommendations
-  const fetchRecommendations = useCallback(async (currentCart) => {
-    if (currentCart.length === 0) {
-      setRecData(null);
-      setCartValue(0);
-      setHeadroom(userAov);
-      setEngineLog([]);
-      setLatencyMs(null);
-      return;
+  const changeVeg = (v) => {
+    setIsVeg(v);
+    if (v) {
+      const dropped = cart.lines.filter((l) => !l.is_veg).length;
+      if (dropped) { cart.keepVeg(); notify(`Removed ${dropped} non-veg item${dropped > 1 ? 's' : ''} from your cart.`); }
     }
-    try {
-      const res = await fetch(`${API_BASE}/api/recommend`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          restaurant_id: selectedRestaurantId,
-          cart_item_ids: currentCart.map(c => c.item_id),
-          profile,
-        }),
-      });
-      const data = await res.json();
-      setRecData(data);
-      setCartValue(data.cart_value || 0);
-      setHeadroom(data.headroom || 0);
-      setUserAov(data.user_aov || 450);
-      setEngineLog(data.engine_log || []);
-      setLatencyMs(data.latency_ms || null);
-    } catch (err) {
-      console.error('Recommend failed:', err);
-    }
-  }, [selectedRestaurantId, profile, userAov]);
+  };
 
-  const addToCart = useCallback((item) => {
-    if (cart.find(c => c.item_id === item.item_id)) return;
-    const newCart = [...cart, item];
-    setCart(newCart);
-    fetchRecommendations(newCart);
-  }, [cart, fetchRecommendations]);
+  const selectRestaurant = (id) => {
+    if (cart.lines.length && id !== cartRid) { cart.clear(); notify('Cart cleared — one restaurant per order.'); }
+    setRestaurantId(id);
+  };
 
-  const removeFromCart = useCallback((itemId) => {
-    const newCart = cart.filter(c => c.item_id !== itemId);
-    setCart(newCart);
-    fetchRecommendations(newCart);
-  }, [cart, fetchRecommendations]);
+  // Remember which restaurant the cart belongs to when its first item goes in.
+  const browseCart = useMemo(() => ({
+    ...cart,
+    add: (item, source) => { if (!cart.lines.length) setCartRid(restaurantId); cart.add(item, source); },
+  }), [cart, restaurantId]);
 
-  const handleProfileChange = useCallback((key, val) => {
-    const newProfile = { ...profile, [key]: val };
-    setProfile(newProfile);
-    if (key === 'city') {
-      // City change: clear everything, restaurants will re-fetch via useEffect
-      setCart([]);
-      setRecData(null);
-      setCartValue(0);
-      setHeadroom(userAov);
-      setEngineLog([]);
-      setLatencyMs(null);
-    } else if (key === 'is_veg') {
-      setCart([]);
-      setRecData(null);
-      setCartValue(0);
-      setHeadroom(userAov);
-      setEngineLog([]);
-      setLatencyMs(null);
-    } else if (cart.length > 0) {
-      setTimeout(() => fetchRecommendations(cart), 50);
-    }
-  }, [profile, cart, fetchRecommendations, userAov]);
-
-  const handleSelectRestaurant = useCallback((restId) => {
-    setSelectedRestaurantId(restId);
-    setCart([]);
-    setRecData(null);
-    setCartValue(0);
-    setHeadroom(userAov);
-    setEngineLog([]);
-    setLatencyMs(null);
-  }, [userAov]);
-
-  const recommendations = recData?.recommendations || [];
+  const step = cart.lines.length ? 3 : restaurantId ? 2 : 1;
 
   return (
-    <div className="min-h-screen p-4 md:p-6 flex flex-col" style={{ background: 'var(--color-zomato-light)' }}>
-      {/* HEADER */}
-      <header className="flex justify-between items-center mb-6 max-w-[1600px] mx-auto w-full">
-        <div className="flex items-center gap-2">
-          <div className="w-10 h-10 rounded-xl flex items-center justify-center text-white shadow-lg"
-            style={{ background: 'var(--color-zomato-red)', boxShadow: '0 4px 14px rgba(226,55,68,0.3)' }}>
-            <Utensils size={20} strokeWidth={2.5} />
-          </div>
-          <h1 className="text-3xl font-extrabold tracking-tight" style={{ color: 'var(--color-zomato-charcoal)' }}>
-            Carto
-          </h1>
-        </div>
-        <div className="flex items-center gap-4">
-          <button className="p-2.5 rounded-xl bg-white border border-[#EAEAEA] text-gray-500 hover:text-[#E23744] transition-colors">
-            <Bell size={20} />
-          </button>
-          <div className="h-10 w-10 rounded-xl overflow-hidden ring-2 ring-white shadow-sm"
-            style={{ background: 'linear-gradient(135deg, #F5B800, #E23744)' }}>
-            <div className="w-full h-full flex items-center justify-center text-white font-bold text-sm">U</div>
-          </div>
-        </div>
-      </header>
+    <div className="min-h-screen px-4 pb-16 pt-5 sm:px-6 lg:px-8">
+      <a href="#main" className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:rounded-lg focus:bg-white focus:p-3">Skip to content</a>
+      <Header step={step} latencyMs={recs.data?.latency_ms ?? null} />
+      <ServerBanner status={boot.status} onRetry={boot.retry} />
 
-      {/* DISCLAIMER */}
-      <DisclaimerBanner />
-
-      {/* MAIN GRID */}
-      <main className="grid grid-cols-12 gap-6 flex-grow max-w-[1600px] mx-auto w-full pb-4">
-        {/* LEFT: Persona + Cart */}
-        <div className="col-span-12 lg:col-span-3 flex flex-col gap-5">
-          <PersonaPanel
-            profile={profile}
-            onProfileChange={handleProfileChange}
-            cart={cart}
-            onRemoveFromCart={removeFromCart}
-            cartValue={cartValue}
-            headroom={headroom}
-            cities={cities}
+      {/* Bento grid: three rows × two columns on desktop; one column in reading order on mobile. */}
+      <main id="main" className="mx-auto mt-6 grid w-full max-w-[1480px] grid-cols-1 gap-5 lg:grid-cols-12 lg:[&>div>section]:h-full">
+        <div className="lg:col-span-4 lg:col-start-1 lg:row-start-1">
+          <SetupTile
+            cities={boot.cities} profiles={boot.profiles}
+            city={city} segment={segment} isVeg={isVeg} mealTime={mealTime}
+            onCity={changeCity} onSegment={setSegment} onVeg={changeVeg} onMeal={setMealTime}
           />
         </div>
 
-        {/* CENTER: Restaurants + Menu + Rail */}
-        <div className="col-span-12 lg:col-span-6 flex flex-col gap-6">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6" style={{ height: '500px' }}>
-            <RestaurantList
-              restaurants={restaurants}
-              selectedId={selectedRestaurantId}
-              onSelect={handleSelectRestaurant}
-            />
-            <MenuPanel
-              menu={filteredMenu}
-              cart={cart}
-              onAddToCart={addToCart}
-              selectedRestaurantId={selectedRestaurantId}
-            />
-          </div>
-          <PairsWellRail
-            recommendations={recommendations}
-            cart={cart}
-            onAddToCart={addToCart}
-            latencyMs={latencyMs}
+        <div className="lg:col-span-8 lg:col-start-5 lg:row-start-1">
+          <BrowseTile
+            city={city} restaurantId={restaurantId}
+            restaurantsState={restaurantsState} menuState={menu}
+            isVeg={isVeg} cart={browseCart} cartRestaurantId={cartRestaurantId}
+            onSelect={selectRestaurant} onBack={() => setRestaurantId(null)}
           />
         </div>
 
-        {/* RIGHT: Insights */}
-        <div className="col-span-12 lg:col-span-3">
-          <InsightsPanel
-            recommendations={recommendations}
-            cart={cart}
-            engineLog={engineLog}
-            latencyMs={latencyMs}
+        <div className="lg:col-span-4 lg:col-start-1 lg:row-start-2">
+          <CartTile cart={cart} aov={persona?.historical_aov ?? recs.data?.user_aov ?? null} />
+        </div>
+
+        <div className="lg:col-span-8 lg:col-start-5 lg:row-start-2">
+          <RecommendRail
+            recs={picks} status={recs.status} error={recs.error} onRetry={recs.retry}
+            cart={cart} onAddRec={(rec) => cart.add(rec, 'ai')} nodesUsed={nodesUsed}
           />
+        </div>
+
+        <div className="lg:col-span-4 lg:col-start-1 lg:row-start-3">
+          <ShowcaseTile />
+        </div>
+
+        <div className="lg:col-span-8 lg:col-start-5 lg:row-start-3">
+          <InsightsTile recs={picks} latencyMs={recs.data?.latency_ms ?? null} engineLog={recs.data?.engine_log ?? []} />
         </div>
       </main>
+
+      <Toast toast={toast} />
     </div>
   );
 }
-
-export default App;

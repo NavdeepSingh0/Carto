@@ -1,90 +1,100 @@
 @import "tailwindcss";
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap');
-@import url('https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&display=swap');
-
+/* ─────────────────────────────────────────────────────────────────────────────
+   Carto design tokens
+   Warm paper canvas · white bento tiles · red used ONLY for the primary action
+   ───────────────────────────────────────────────────────────────────────────── */
 @theme {
-  --color-zomato-red: #E23744;
-  --color-zomato-gold: #F5B800;
-  --color-zomato-charcoal: #1A1A1A;
-  --color-zomato-light: #F4F5F7;
-  --color-surface: #FFFFFF;
-  --color-border: #EAEAEA;
-  --color-text-primary: #111827;
-  --color-text-secondary: #6B7280;
-
-  --shadow-bento: 0 2px 10px rgba(0, 0, 0, 0.03), 0 10px 25px -5px rgba(0, 0, 0, 0.04);
-  --shadow-bento-hover: 0 20px 40px -10px rgba(0, 0, 0, 0.08);
-  --shadow-float: 0 20px 40px -12px rgba(226, 55, 68, 0.15);
-
   --font-sans: 'Inter', ui-sans-serif, system-ui, sans-serif;
-  --font-mono: 'Fira Code', ui-monospace, monospace;
+  --font-display: 'Bricolage Grotesque', 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, 'Cascadia Code', 'SF Mono', Menlo, Consolas, monospace;
+
+  --color-canvas: #f5f1ea;
+  --color-surface: #ffffff;
+  --color-sunken: #f8f5f0;
+  --color-ink: #1c1a17;
+  --color-muted: #68635b;      /* 5.6:1 on white */
+  --color-faint: #8f897f;      /* decorative / large text only */
+  --color-line: #e9e3d8;
+
+  --color-brand: #e23744;
+  --color-brand-strong: #cf2a39; /* white text on this = 5.2:1 */
+  --color-brand-soft: #fdecee;
+  --color-veg: #1e9e55;
+  --color-nonveg: #d8352b;
+  --color-gold: #f2b01e;
+  --color-night: #1b1a1f;
+
+  --radius-tile: 28px;
+  --shadow-tile: 0 1px 2px rgb(60 40 10 / 0.04), 0 12px 32px -12px rgb(60 40 10 / 0.12);
+  --shadow-lift: 0 18px 40px -14px rgb(60 40 10 / 0.25);
 }
 
-/* ── Global ───────────────────────────────────────────────────────────────── */
-html {
-  scroll-behavior: smooth;
-}
+html { scroll-behavior: smooth; }
 
 body {
-  font-family: var(--font-sans);
-  background: var(--color-zomato-light);
-  color: var(--color-text-primary);
   margin: 0;
+  font-family: var(--font-sans);
+  color: var(--color-ink);
+  background:
+    radial-gradient(900px 500px at 8% -10%, #fbe9dc 0%, transparent 60%),
+    radial-gradient(800px 500px at 100% 0%, #f9efd2 0%, transparent 55%),
+    var(--color-canvas);
+  background-attachment: fixed;
   -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
-#root {
-  min-height: 100vh;
-}
+h1, h2, h3, .font-display { font-family: var(--font-display); letter-spacing: -0.01em; }
 
-/* ── Utility: hide horizontal scrollbar ───────────────────────────────────── */
-.scrollbar-hide::-webkit-scrollbar {
-  display: none;
-}
-
-.scrollbar-hide {
-  -ms-overflow-style: none;
-  scrollbar-width: none;
-}
-
-/* ── Custom thin scrollbar ────────────────────────────────────────────────── */
-.custom-scroll::-webkit-scrollbar {
-  width: 4px;
-}
-
-.custom-scroll::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.custom-scroll::-webkit-scrollbar-thumb {
-  background-color: #E2E8F0;
-  border-radius: 4px;
-}
-
-.custom-scroll::-webkit-scrollbar-thumb:hover {
-  background-color: #CBD5E1;
-}
-
-/* ── Bento Card base ──────────────────────────────────────────────────────── */
-.bento-card {
+/* ── Tile: the bento building block ─────────────────────────────────────────── */
+.tile {
   background: var(--color-surface);
-  border-radius: 24px;
-  border: 1px solid var(--color-border);
-  box-shadow: var(--shadow-bento);
-  transition: box-shadow 0.3s ease, transform 0.3s ease;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-tile);
+  box-shadow: var(--shadow-tile);
 }
 
-.bento-card:hover {
-  box-shadow: var(--shadow-bento-hover);
-}
-
-/* ── Section Labels ───────────────────────────────────────────────────────── */
-.section-label {
-  font-size: 11px;
-  font-weight: 700;
-  color: #9CA3AF;
+.eyebrow {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
-  letter-spacing: 0.1em;
+  color: var(--color-muted);
+}
+
+/* ── Focus, motion, scrolling ───────────────────────────────────────────────── */
+:focus-visible {
+  outline: 2px solid var(--color-brand-strong);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+
+.scroll-soft { scrollbar-width: thin; scrollbar-color: #d9d1c3 transparent; }
+.scroll-soft::-webkit-scrollbar { width: 8px; height: 8px; }
+.scroll-soft::-webkit-scrollbar-thumb { background: #d9d1c3; border-radius: 8px; }
+.scroll-soft::-webkit-scrollbar-track { background: transparent; }
+.no-scrollbar { scrollbar-width: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
+
+@keyframes shimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+.shimmer {
+  background: linear-gradient(90deg, #f1ece3 25%, #faf7f2 37%, #f1ece3 63%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

@@ -44,6 +44,13 @@ pip install -r requirements.txt
 python -m uvicorn main:app --host 0.0.0.0 --port 8085 --reload
 ```
 
+Run the backend regression tests (determinism, input validation, veg/extension constraints, <100ms budget):
+```bash
+cd bento_demo/backend
+pip install -r requirements-dev.txt
+pytest -q
+```
+
 ### Terminal 2 (React Frontend)
 ```bash
 cd bento_demo/frontend
@@ -52,3 +59,6 @@ npm run dev
 ```
 
 Visit `http://localhost:5174` in your browser.
+
+### Frontend layout
+`bento_demo/frontend/src/` — `components/` (one file per bento tile), `hooks/` (data fetching, cart, recommendations — all abortable), `lib/` (API client, food visuals, copy). Design rationale: [`docs/CSAO_Frontend_Design_Spec.md`](docs/CSAO_Frontend_Design_Spec.md).

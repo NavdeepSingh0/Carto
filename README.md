@@ -1,5 +1,5 @@
 <h1 align="center">Cart Super Add-On (CSAO) Rail Recommendation System</h1>
-<p align="center"><i>Zomathon Hackathon Submission — Team Navdeep · Aarna · Khushbu</i></p>
+<p align="center"><i>Zomathon Hackathon Submission — Navdeep </i></p>
 
 ## Overview
 This repository contains the complete end-to-end source code for the CSAO Recommendation System, tackling Zomathon Problem Statement 2.
@@ -26,6 +26,12 @@ Our solution implements a **Two-Stage Context-Aware Recommendation Engine** desi
     ├── train_lightgbm.py       # Stage 2 ranker training + Isotonic Calibration
     └── train_and_export.py     # End-to-end pipeline runner
 ```
+## Demo 
+
+
+https://github.com/user-attachments/assets/e7d24ef4-8dab-4071-a074-1448de8b2b38
+
+
 
 ## System Architecture Highlights
 1. **Stage 1: The Hexagon Candidate Engine** - Generates a targeted pool of ~50-100 candidates based on culinary rules (Extension, Texture, Co-Occurrence, Time-of-Day Beverage, Regional Dessert, Budget/Habit).
